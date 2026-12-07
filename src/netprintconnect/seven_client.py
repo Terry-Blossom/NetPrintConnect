@@ -2,6 +2,16 @@ import re
 from pathlib import Path
 from playwright.async_api import Browser, async_playwright
 from .models import PrintJobResult
+from .security import (
+    build_safe_qr_path,
+    get_chromium_launch_args,
+    restrict_file_permissions,
+    validate_color_mode,
+    validate_paper_size,
+    validate_pin,
+    validate_upload_file,
+)
+
 
 async def upload_to_seven(
     file_path: str | Path,
@@ -21,28 +31,23 @@ async def upload_to_seven(
     :param user_id: 会員ユーザーID / メールアドレス
     :param password: 会員パスワード
     """
-    path = Path(file_path).resolve()
-    if not path.exists():
-        raise FileNotFoundError(f"File not found: {path}")
+    path = validate_upload_file(file_path, max_size_mb=10.0)
+    target_size = validate_paper_size(paper_size)
+    normalized_color = validate_color_mode(color_mode)
+    validated_pin = validate_pin(pin)
 
-    # ファイルサイズ上限チェック (10MB)
-    size_mb = path.stat().st_size / (1024 * 1024)
-    if size_mb > 10.0:
-        raise ValueError(f"ファイルサイズが上限（10MB）を超えています: {size_mb:.2f}MB")
-
-    # 暗証番号バリデーション
-    if pin is not None and not re.match(r"^\d{4}$", str(pin).strip()):
-        raise ValueError("暗証番号 (PIN) は半角数字4桁で指定してください。")
+    if bool(user_id and user_id.strip()) != bool(password):
+        raise ValueError("会員ログインを利用する場合は、ユーザーIDとパスワードの両方を指定してください。")
 
     own_playwright = None
     own_browser = None
     context = None
-    
+
     if browser is None:
         own_playwright = await async_playwright().start()
         own_browser = await own_playwright.chromium.launch(
             headless=True,
-            args=["--disable-blink-features=AutomationControlled", "--no-sandbox"]
+            args=get_chromium_launch_args()
         )
         active_browser = own_browser
     else:
@@ -51,7 +56,8 @@ async def upload_to_seven(
     try:
         context = await active_browser.new_context(
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36",
-            locale="ja-JP"
+            locale="ja-JP",
+            ignore_https_errors=False,
         )
         page = await context.new_page()
 
@@ -101,8 +107,10 @@ async def upload_to_seven(
                 if m:
                     code = m.group(1).strip()
 
+            await page.close()
+
             from .pricing import estimate_cost
-            cost = estimate_cost("seven", paper_size or "A4", color_mode, None)
+            cost = estimate_cost("seven", target_size or "A4", normalized_color, None)
 
             return PrintJobResult(
                 service="seven",
@@ -111,7 +119,7 @@ async def upload_to_seven(
                 print_code=code or "会員マイページ登録済",
                 expires_at="最長7日間 (会員有効期限)",
                 page_count=None,
-                color_mode=color_mode or "店舗選択",
+                color_mode=normalized_color or "店舗選択",
                 estimated_cost=cost,
                 qr_code_path=None,
                 details="セブン-イレブンのマルチコピー機で「ネットプリント」を選び、予約番号を入力してください。"
@@ -134,11 +142,10 @@ async def upload_to_seven(
         await page.wait_for_timeout(1000)
 
         ext = path.suffix.lower()
-        target_size = paper_size.upper() if paper_size else None
 
-        # 用紙サイズ指定
+        # 用紙サイズ指定（セレクタ文字列連結を避け filter で安全に指定）
         if target_size:
-            size_label = page.locator(f"label:has-text('{target_size}'), span:has-text('{target_size}')").first
+            size_label = page.locator("label, span").filter(has_text=target_size).first
             if await size_label.count() > 0 and await size_label.is_visible():
                 await size_label.click()
                 await page.wait_for_timeout(300)
@@ -149,7 +156,7 @@ async def upload_to_seven(
                     w, h = img.size
                     ratio = max(w, h) / min(w, h)
                     if ratio < 1.25 or ratio > 1.55:
-                        a4_label = page.locator("label:has-text('普通紙　A4'), span:has-text('普通紙　A4')").first
+                        a4_label = page.locator("label, span").filter(has_text="普通紙　A4").first
                         if await a4_label.count() > 0 and await a4_label.is_visible():
                             await a4_label.click()
                             await page.wait_for_timeout(300)
@@ -157,22 +164,22 @@ async def upload_to_seven(
                 pass
 
         # カラーモード指定 ('color' または 'mono')
-        if color_mode:
-            c_label_text = "白黒" if color_mode.lower() in ["mono", "monochrome", "black", "bw"] else "カラー"
-            c_label = page.locator(f"label:has-text('{c_label_text}'), span:has-text('{c_label_text}')").first
+        if normalized_color:
+            c_label_text = "白黒" if normalized_color in ["mono", "monochrome", "black", "bw", "白黒"] else "カラー"
+            c_label = page.locator("label, span").filter(has_text=c_label_text).first
             if await c_label.count() > 0 and await c_label.is_visible():
                 await c_label.click()
                 await page.wait_for_timeout(300)
 
         # 暗証番号指定（4桁数字）
-        if pin and re.match(r"^\d{4}$", str(pin)):
+        if validated_pin:
             pin_radio = page.locator("label:has-text('設定する')").first
             if await pin_radio.count() > 0 and await pin_radio.is_visible():
                 await pin_radio.click()
                 await page.wait_for_timeout(300)
                 pin_input = page.locator("input[type='password'], input[maxlength='4']").first
                 if await pin_input.count() > 0 and await pin_input.is_visible():
-                    await pin_input.fill(str(pin))
+                    await pin_input.fill(validated_pin)
                     await page.wait_for_timeout(300)
 
         # 4. 「登録する」ボタンをクリック
@@ -191,12 +198,12 @@ async def upload_to_seven(
         for _ in range(30):
             await page.wait_for_timeout(1000)
             text = await page.locator("body").inner_text()
-            
+
             # プリント予約番号：XXXXXXXX
             code_match = re.search(r"プリント予約番号[：:]\s*([A-Z0-9]{8})", text)
             if code_match:
                 code = code_match.group(1).strip()
-                
+
                 exp_match = re.search(r"有効期限[：:]\s*([0-9/\s:]+)", text)
                 if exp_match:
                     expires_at = exp_match.group(1).strip()
@@ -250,8 +257,9 @@ async def upload_to_seven(
                                     break
 
                     if target_img:
-                        dest = path.parent / f"{path.stem}_{code}_qr.png"
+                        dest = build_safe_qr_path(path, code)
                         await target_img.screenshot(path=str(dest))
+                        restrict_file_permissions(dest)
                         qr_path = str(dest)
 
                     await qr_page.close()
@@ -262,7 +270,7 @@ async def upload_to_seven(
         await page.close()
 
         from .pricing import estimate_cost
-        cost = estimate_cost("seven", paper_size or "A4", color_mode, page_count)
+        cost = estimate_cost("seven", target_size or "A4", normalized_color, page_count)
 
         return PrintJobResult(
             service="seven",
@@ -271,7 +279,7 @@ async def upload_to_seven(
             print_code=code,
             expires_at=expires_at,
             page_count=page_count,
-            color_mode=color_mode or "店舗選択",
+            color_mode=normalized_color or "店舗選択",
             estimated_cost=cost,
             qr_code_path=qr_path,
             details="セブン-イレブンのマルチコピー機で「プリント」→「ネットプリント」を選び、8桁の予約番号を入力してください。"
