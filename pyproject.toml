@@ -3,8 +3,9 @@ name = "netprintconnect"
 version = "0.1.0"
 description = "Headless CLI and MCP server for uploading documents and photos to Japan convenience store printers"
 readme = "README.md"
+license = "MIT"
 authors = [
-    { name = "BrowserOS Build", email = "build@localhost" }
+    { name = "Terry-Blossom" }
 ]
 requires-python = ">=3.12"
 dependencies = [
@@ -12,9 +13,17 @@ dependencies = [
     "mcp>=2.3.0",
     "pillow>=13.0.0",
     "playwright>=1.64.0",
-    "pydantic>=2.14.1",
+    "pypdf>=5.0.0",
     "qrcode>=8.2",
     "rich>=15.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "mypy>=1.13",
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.8",
 ]
 
 [project.scripts]
@@ -23,3 +32,22 @@ netprintconnect = "netprintconnect:main"
 [build-system]
 requires = ["uv_build>=0.12.23,<0.13.0"]
 build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.12"
+warn_return_any = true
+warn_unused_configs = true
+check_untyped_defs = true
+ignore_missing_imports = true

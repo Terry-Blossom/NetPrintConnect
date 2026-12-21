@@ -41,12 +41,17 @@ _PAPER_SIZE_MAP: dict[str, str] = {
     "はがき": "はがき",
 }
 
-ALLOWED_COLOR_MODES: frozenset[str] = frozenset(
-    {"color", "mono", "monochrome", "black", "bw", "カラー", "白黒"}
-)
+MONO_COLOR_MODES: frozenset[str] = frozenset({"mono", "monochrome", "black", "bw", "白黒"})
+COLOR_COLOR_MODES: frozenset[str] = frozenset({"color", "カラー"})
+ALLOWED_COLOR_MODES: frozenset[str] = MONO_COLOR_MODES | COLOR_COLOR_MODES
 
 _PRINT_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 _PIN_RE = re.compile(r"^\d{4}$")
+
+
+def _norm_path(path: Path) -> Path:
+    """比較用にパスを正規化する（Windowsの大文字小文字・区切り文字差を吸収）。"""
+    return Path(os.path.normcase(str(path)))
 
 
 def validate_target(target: str) -> str:
@@ -69,13 +74,15 @@ def validate_paper_size(paper_size: str | None) -> str | None:
 
 
 def validate_color_mode(color_mode: str | None) -> str | None:
-    """カラーモードを検証・正規化する。"""
+    """カラーモードを検証し、正規値 ('color' / 'mono') に変換する。"""
     if color_mode is None:
         return None
     normalized = color_mode.strip().lower()
-    if normalized not in ALLOWED_COLOR_MODES:
-        raise ValueError(f"無効なカラーモードです: {color_mode!r}")
-    return normalized
+    if normalized in MONO_COLOR_MODES:
+        return "mono"
+    if normalized in COLOR_COLOR_MODES:
+        return "color"
+    raise ValueError(f"無効なカラーモードです: {color_mode!r}")
 
 
 def validate_pin(pin: str | None) -> str | None:
@@ -88,9 +95,7 @@ def validate_pin(pin: str | None) -> str | None:
     return cleaned
 
 
-def validate_credentials_scope(
-    target: str, user_id: str | None, password: str | None
-) -> None:
+def validate_credentials_scope(target: str, user_id: str | None, password: str | None) -> None:
     """
     認証情報の指定スコープを検証する。
     - 異なる第三者サービス（セブン/ネットワークプリント）両方へ同一資格情報を送信しない
@@ -99,7 +104,9 @@ def validate_credentials_scope(
     has_user = bool(user_id and user_id.strip())
     has_pass = bool(password)
     if has_user != has_pass:
-        raise ValueError("会員ログインを利用する場合は、ユーザーIDとパスワードの両方を指定してください。")
+        raise ValueError(
+            "会員ログインを利用する場合は、ユーザーIDとパスワードの両方を指定してください。"
+        )
     if target == "all" and has_user and has_pass:
         raise ValueError(
             "セキュリティ保護のため、target='all' で共通の認証情報を直接指定することはできません。"
@@ -110,25 +117,27 @@ def validate_credentials_scope(
 def validate_upload_file(file_path: str | Path, max_size_mb: float = 10.0) -> Path:
     """
     アップロード対象ファイルの安全性・形式・サイズを検証する。
-    環境変数 NETPRINT_ALLOWED_DIRS が設定されている場合、許可ディレクトリ配下のみに制限する。
+    環境変数 NETPRINT_ALLOWED_DIRS が設定されている場合、存在確認より前に
+    許可ディレクトリ配下か検証する（ディレクトリ外の存在オラクル防止）。
     """
-    path = Path(file_path).resolve()
-    if not path.exists():
-        raise FileNotFoundError(f"File not found: {path}")
-    if not path.is_file():
-        raise ValueError(f"通常ファイルのみアップロード可能です: {path}")
+    path = Path(file_path).expanduser().resolve()
 
     allowed_dirs_env = os.environ.get("NETPRINT_ALLOWED_DIRS", "").strip()
     if allowed_dirs_env:
         allowed_dirs = [
-            Path(d).expanduser().resolve()
-            for d in allowed_dirs_env.split(os.pathsep)
-            if d.strip()
+            Path(d).expanduser().resolve() for d in allowed_dirs_env.split(os.pathsep) if d.strip()
         ]
-        if allowed_dirs and not any(path.is_relative_to(d) for d in allowed_dirs):
-            raise PermissionError(
-                f"許可されたディレクトリ外のファイルはアップロードできません: {path.name}"
-            )
+        if allowed_dirs:
+            norm_path = _norm_path(path)
+            if not any(norm_path.is_relative_to(_norm_path(d)) for d in allowed_dirs):
+                raise PermissionError(
+                    f"許可されたディレクトリ外のファイルはアップロードできません: {path.name}"
+                )
+
+    if not path.exists():
+        raise FileNotFoundError(f"File not found: {path}")
+    if not path.is_file():
+        raise ValueError(f"通常ファイルのみアップロード可能です: {path}")
 
     if path.suffix.lower() not in ALLOWED_PRINT_EXTENSIONS:
         raise ValueError(
@@ -173,7 +182,7 @@ def build_safe_qr_path(source_path: Path, print_code: str) -> Path:
 
     parent_dir = source_path.parent.resolve()
     dest = parent_dir / f"{source_path.stem}_{cleaned_code}_qr.png"
-    if dest.parent.resolve() != parent_dir:
+    if _norm_path(dest.parent.resolve()) != _norm_path(parent_dir):
         raise ValueError("QRコードの保存先パスが不正です。")
     if dest.is_symlink():
         raise ValueError(f"シンボリックリンクへの上書きは禁止されています: {dest}")
@@ -186,9 +195,7 @@ def restrict_file_permissions(path: Path) -> None:
         os.chmod(path, 0o600)
 
 
-def sanitize_error_message(
-    message: str, secrets: tuple[str | None, ...] = ()
-) -> str:
+def sanitize_error_message(message: str, secrets: tuple[str | None, ...] = ()) -> str:
     """エラーメッセージから機密情報（パスワード・暗証番号等）をマスクする。"""
     sanitized = str(message)
     for secret in secrets:
