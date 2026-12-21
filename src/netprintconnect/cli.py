@@ -1,6 +1,8 @@
 import asyncio
 import json
+import os
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 import click
 from rich.console import Console
@@ -9,9 +11,19 @@ from rich.table import Table
 
 from .models import PrintJobResult
 from .networkprint_client import upload_to_networkprint
+from .security import (
+    sanitize_error_message,
+    validate_color_mode,
+    validate_credentials_scope,
+    validate_paper_size,
+    validate_pin,
+    validate_target,
+)
 from .seven_client import upload_to_seven
 
 console = Console()
+err_console = Console(stderr=True)
+
 
 @click.group(invoke_without_command=True)
 @click.pass_context
@@ -19,6 +31,7 @@ def cli(ctx):
     """ネットワークプリント & ネットプリント ヘッドレスアップロードツール"""
     if ctx.invoked_subcommand is None:
         console.print(ctx.get_help())
+
 
 @cli.command("upload")
 @click.argument("file_paths", nargs=-1, required=True, type=click.Path(exists=True, dir_okay=False, path_type=Path))
@@ -54,24 +67,64 @@ def cli(ctx):
 @click.option("--json-output", is_flag=True, default=False, help="結果をJSON形式で標準出力に出力（AI・スクリプト連携用）")
 def upload_command(file_paths: tuple[Path, ...], target: str, paper: str, color: str | None, pin: str | None, no_qr: bool, user: str | None, password: str | None, json_output: bool):
     """指定したファイル（単一または複数）をコンビニプリントにアップロードし、予約番号を発行します。"""
-    asyncio.run(_run_upload_all(file_paths, target, paper_size=paper, color_mode=color, pin=pin, save_qr=not no_qr, user=user, password=password, json_output=json_output))
+    try:
+        validated_target = validate_target(target)
+        validated_paper = validate_paper_size(paper) or "A4"
+        validated_color = validate_color_mode(color)
+        validated_pin = validate_pin(pin)
+        validate_credentials_scope(validated_target, user, password)
+    except ValueError as e:
+        raise click.UsageError(str(e)) from e
+
+    if password and not json_output:
+        err_console.print(
+            "[yellow]警告: --password (-P) 引数はプロセス一覧やシェル履歴に残る可能性があります。"
+            "環境変数 (NETWORKPRINT_PASSWORD / SEVEN_PASSWORD) の使用を推奨します。[/yellow]"
+        )
+
+    asyncio.run(
+        _run_upload_all(
+            file_paths,
+            validated_target,
+            paper_size=validated_paper,
+            color_mode=validated_color,
+            pin=validated_pin,
+            save_qr=not no_qr,
+            user=user,
+            password=password,
+            json_output=json_output,
+        )
+    )
+
 
 async def _run_upload_all(file_paths: tuple[Path, ...], target: str, paper_size: str, color_mode: str | None, pin: str | None, save_qr: bool, user: str | None, password: str | None, json_output: bool):
-    import os
     all_results: list[PrintJobResult] = []
     all_errors: list[dict] = []
+
+    np_member_enabled = bool((user or os.environ.get("NETWORKPRINT_USER")) and (password or os.environ.get("NETWORKPRINT_PASSWORD")))
+    seven_member_enabled = bool((user or os.environ.get("SEVEN_USER")) and (password or os.environ.get("SEVEN_PASSWORD")))
+    member_active = (target in ["all", "networkprint"] and np_member_enabled) or (target in ["all", "seven"] and seven_member_enabled)
+
+    secrets = (
+        password,
+        pin,
+        os.environ.get("NETWORKPRINT_PASSWORD"),
+        os.environ.get("SEVEN_PASSWORD"),
+    )
 
     for file_path in file_paths:
         if not json_output:
             console.print(f"[bold cyan]📁 ファイル:[/bold cyan] {file_path.resolve()}")
-            console.print(f"[bold cyan]対象サービス:[/bold cyan] {target} | [bold cyan]サイズ:[/bold cyan] {paper_size}" + 
-                          (f" | [bold cyan]カラー:[/bold cyan] {color_mode}" if color_mode else "") +
-                          (f" | [bold cyan]暗証番号:[/bold cyan] {pin}" if pin else "") +
-                          (f" | [bold cyan]会員モード:[/bold cyan] 有効" if (user or os.environ.get("NETWORKPRINT_USER") or os.environ.get("SEVEN_USER")) else "") + "\n")
+            console.print(
+                f"[bold cyan]対象サービス:[/bold cyan] {target} | [bold cyan]サイズ:[/bold cyan] {paper_size}" +
+                (f" | [bold cyan]カラー:[/bold cyan] {color_mode}" if color_mode else "") +
+                (" | [bold cyan]暗証番号:[/bold cyan] ****" if pin else "") +
+                (" | [bold cyan]会員モード:[/bold cyan] 有効" if member_active else "") + "\n"
+            )
 
         tasks = []
         if target in ["all", "networkprint"]:
-            if pin:
+            if pin and not json_output:
                 console.print("[dim yellow]※ ネットワークプリント (ファミマ/ローソン) はゲスト暗証番号非対応のため、PINはセブン-イレブンにのみ適用されます。[/dim yellow]")
             np_user = user or os.environ.get("NETWORKPRINT_USER")
             np_pass = password or os.environ.get("NETWORKPRINT_PASSWORD")
@@ -88,9 +141,10 @@ async def _run_upload_all(file_paths: tuple[Path, ...], target: str, paper_size:
                     res = await task
                     all_results.append(res)
                 except Exception as e:
-                    all_errors.append({"file": file_path.name, "service": svc_name, "error": str(e)})
+                    safe_err = sanitize_error_message(str(e), secrets)
+                    all_errors.append({"file": file_path.name, "service": svc_name, "error": safe_err})
                     if not json_output:
-                        console.print(f"[bold red]× {svc_name} エラー:[/bold red] {e}")
+                        console.print(f"[bold red]× {svc_name} エラー:[/bold red] {safe_err}")
 
     if json_output:
         output_data = {
@@ -165,11 +219,6 @@ async def _run_upload_all(file_paths: tuple[Path, ...], target: str, paper_size:
             except Exception:
                 pass
 
-class nullcontext:
-    def __enter__(self):
-        return None
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        pass
 
 @cli.command("clean")
 @click.option("--dir", "-d", "target_dir", type=click.Path(exists=True, file_okay=False, path_type=Path), default=".", help="クリーンアップ対象ディレクトリ")
@@ -179,16 +228,18 @@ def clean_command(target_dir: Path):
     for pattern in ["*_qr.png", "debug_*.png"]:
         for file in target_dir.glob(pattern):
             try:
+                if file.is_symlink() or not file.is_file():
+                    continue
                 file.unlink()
                 count += 1
             except Exception:
                 pass
     console.print(f"[bold green]{count} 個の一時ファイルをクリーンアップしました。[/bold green]")
 
+
 @cli.command("setup-claude")
 def setup_claude_command():
     """Claude Desktop 用の MCP 設定スニペットを表示します。"""
-    import sys
     cfg = {
         "mcpServers": {
             "netprintconnect": {
@@ -200,14 +251,17 @@ def setup_claude_command():
     console.print("[bold cyan]以下のJSONを claude_desktop_config.json の \"mcpServers\" に追加してください:[/bold cyan]\n")
     print(json.dumps(cfg, indent=2))
 
+
 @cli.command("server")
 def server_command():
     """MCP (Model Context Protocol) サーバーとして起動します。"""
     from .mcp_server import run_mcp_server
     run_mcp_server()
 
+
 def main():
     cli()
+
 
 if __name__ == "__main__":
     main()

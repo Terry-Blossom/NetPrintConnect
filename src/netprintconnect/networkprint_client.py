@@ -2,6 +2,15 @@ import re
 from pathlib import Path
 from playwright.async_api import Browser, async_playwright
 from .models import PrintJobResult
+from .security import (
+    build_safe_qr_path,
+    get_chromium_launch_args,
+    restrict_file_permissions,
+    validate_color_mode,
+    validate_paper_size,
+    validate_upload_file,
+)
+
 
 async def upload_to_networkprint(
     file_path: str | Path,
@@ -20,24 +29,22 @@ async def upload_to_networkprint(
     :param user_id: 会員ID/メールアドレス (指定時は会員ログインモード)
     :param password: 会員パスワード
     """
-    path = Path(file_path).resolve()
-    if not path.exists():
-        raise FileNotFoundError(f"File not found: {path}")
+    path = validate_upload_file(file_path, max_size_mb=10.0)
+    normalized_paper = validate_paper_size(paper_size) or "A4"
+    normalized_color = validate_color_mode(color_mode)
 
-    # ファイルサイズ上限チェック (10MB)
-    size_mb = path.stat().st_size / (1024 * 1024)
-    if size_mb > 10.0:
-        raise ValueError(f"ファイルサイズが上限（10MB）を超えています: {size_mb:.2f}MB")
+    if bool(user_id and user_id.strip()) != bool(password):
+        raise ValueError("会員ログインを利用する場合は、ユーザーIDとパスワードの両方を指定してください。")
 
     own_playwright = None
     own_browser = None
     context = None
-    
+
     if browser is None:
         own_playwright = await async_playwright().start()
         own_browser = await own_playwright.chromium.launch(
             headless=True,
-            args=["--disable-blink-features=AutomationControlled", "--no-sandbox"]
+            args=get_chromium_launch_args()
         )
         active_browser = own_browser
     else:
@@ -46,7 +53,8 @@ async def upload_to_networkprint(
     try:
         context = await active_browser.new_context(
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36",
-            locale="ja-JP"
+            locale="ja-JP",
+            ignore_https_errors=False,
         )
         page = await context.new_page()
 
@@ -101,8 +109,10 @@ async def upload_to_networkprint(
                 if m:
                     user_code = m.group(1).strip()
 
+            await page.close()
+
             from .pricing import estimate_cost
-            cost = estimate_cost("networkprint", paper_size or "A4", color_mode, None)
+            cost = estimate_cost("networkprint", normalized_paper, normalized_color, None)
 
             return PrintJobResult(
                 service="networkprint",
@@ -111,7 +121,7 @@ async def upload_to_networkprint(
                 print_code=user_code or "会員マイボックス登録済",
                 expires_at="最長30日間 (会員有効期限)",
                 page_count=None,
-                color_mode=color_mode or "店舗選択",
+                color_mode=normalized_color or "店舗選択",
                 estimated_cost=cost,
                 qr_code_path=None,
                 details=f"会員マイボックスに登録されました。ご自身のユーザー番号({user_code})でマルチコピー機から印刷できます。"
@@ -120,7 +130,7 @@ async def upload_to_networkprint(
         # ==================== ゲストモード (Lite) ====================
         # 1. 登録開始ページへアクセス
         await page.goto("https://networkprint.ne.jp/Lite/start?lang=jajp", timeout=60000, wait_until="domcontentloaded")
-        
+
         # 2. 利用規約への同意
         agreement = page.locator("#agreement")
         await agreement.wait_for(state="attached", timeout=15000)
@@ -131,7 +141,7 @@ async def upload_to_networkprint(
         file_inputs = await page.locator("input[type='file']").all()
         if not file_inputs:
             raise RuntimeError("NetworkPrint file input element was not found.")
-        
+
         await file_inputs[0].set_input_files(str(path))
 
         # 4. アップロード後の画面遷移待ち（Lite/image または Lite/document または Lite/preview）
@@ -144,8 +154,7 @@ async def upload_to_networkprint(
             if await combobox.count() > 0 and await combobox.is_visible():
                 await combobox.click()
                 await page.wait_for_timeout(600)
-                target_size = paper_size.upper()
-                option = page.locator(".v-overlay-container .v-list-item, [role='option']").filter(has_text=target_size).first
+                option = page.locator(".v-overlay-container .v-list-item, [role='option']").filter(has_text=normalized_paper).first
                 if await option.count() > 0 and await option.is_visible():
                     await option.click()
                     await page.wait_for_timeout(600)
@@ -154,14 +163,14 @@ async def upload_to_networkprint(
         register_btn = page.locator("#registerButton, input[value='ファイルを登録'], button:has-text('ファイルを登録'), button:has-text('そのまま登録'), a:has-text('そのまま登録')").first
         if await register_btn.count() > 0 and await register_btn.is_visible():
             await register_btn.click()
-        
+
         # 登録完了画面（/Lite/preview）への遷移待ち
         await page.wait_for_url("**/Lite/preview**", wait_until="commit", timeout=40000)
         await page.wait_for_timeout(2000)
 
         # 5. ユーザー番号・有効期限・QRコードの抽出
         body_text = await page.locator("body").inner_text()
-        
+
         # ユーザー番号抽出（英数字10桁）
         # 「ユーザー番号」の次の行に表示される
         user_code = None
@@ -214,8 +223,9 @@ async def upload_to_networkprint(
                                     break
 
                     if target_img:
-                        dest = path.parent / f"{path.stem}_{user_code}_qr.png"
+                        dest = build_safe_qr_path(path, user_code)
                         await target_img.screenshot(path=str(dest))
+                        restrict_file_permissions(dest)
                         qr_path = str(dest)
             except Exception:
                 pass
@@ -223,7 +233,7 @@ async def upload_to_networkprint(
         await page.close()
 
         from .pricing import estimate_cost
-        cost = estimate_cost("networkprint", paper_size or "A4", color_mode, None)
+        cost = estimate_cost("networkprint", normalized_paper, normalized_color, None)
 
         return PrintJobResult(
             service="networkprint",
@@ -232,7 +242,7 @@ async def upload_to_networkprint(
             print_code=user_code,
             expires_at=expires_at,
             page_count=None,
-            color_mode=color_mode or "店舗選択",
+            color_mode=normalized_color or "店舗選択",
             estimated_cost=cost,
             qr_code_path=qr_path,
             details="マルチコピー機で「ネットワークプリント」を選択し、ユーザー番号を入力してください。"
